@@ -1,148 +1,397 @@
-/* Rede: a sala se junta por servidores públicos (mensagens cifradas); a partida corre direto entre os aparelhos. O anfitrião conduz. */
+/* Rede: o aparelho do anfitrião conduz a partida e manda a cada jogador só o que ele pode ver, cifrado. */
 (function () {
 'use strict';
-const enc = new TextEncoder(), dec = new TextDecoder(), ALG = { name: 'ECDH', namedCurve: 'P-256' };
-const b64 = b => { const u = new Uint8Array(b); let s = ''; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192)); return btoa(s); };
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
 const un64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
-const aleat = n => { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; return [...crypto.getRandomValues(new Uint8Array(n))].map(x => a[x % a.length]).join(''); };
+const aleat = n => { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < n; i++) s += a[Motor.sorteio(a.length)]; return s; };
+const ALG = { name: 'ECDH', namedCurve: 'P-256' };
 const guarda = { get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } }, del(k) { try { localStorage.removeItem(k); } catch (e) { } } };
-const novaChave = async () => { const k = await crypto.subtle.generateKey(ALG, true, ['deriveKey']); return { priv: await crypto.subtle.exportKey('jwk', k.privateKey), pub: b64(await crypto.subtle.exportKey('raw', k.publicKey)) }; };
-const deriva = async (jwk, pub) => crypto.subtle.deriveKey({ name: 'ECDH', public: await crypto.subtle.importKey('raw', un64(pub), ALG, false, []) }, await crypto.subtle.importKey('jwk', jwk, ALG, false, ['deriveKey']), { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-const cifra = async (k, o) => { const iv = crypto.getRandomValues(new Uint8Array(12)); return { v: b64(iv), c: b64(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, enc.encode(JSON.stringify(o)))) }; };
-const decifra = async (k, m) => JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: un64(m.v) }, k, un64(m.c))));
-const topico = async cod => CONFIG.prefixo + b64(await crypto.subtle.digest('SHA-256', enc.encode('sala:' + cod))).replace(/[^A-Za-z0-9]/g, '').slice(0, 22);
-const limpa = (n, m = 12) => String(n || '').replace(/[\u0000-\u001f<>&"]/g, '').replace(/\s+/g, ' ').trim().slice(0, m);
-const visOk = v => ({ pelo: limpa(v && v.pelo, 8), ch: limpa(v && v.ch, 10), b: Math.max(0, Math.min(7, (v && v.b) | 0)) });
 
+async function novaChave() {
+  const k = await crypto.subtle.generateKey(ALG, true, ['deriveKey']);
+  return { priv: await crypto.subtle.exportKey('jwk', k.privateKey), pub: b64(await crypto.subtle.exportKey('raw', k.publicKey)) };
+}
+async function deriva(jwk, pub) {
+  const p = await crypto.subtle.importKey('jwk', jwk, ALG, false, ['deriveKey']);
+  const q = await crypto.subtle.importKey('raw', un64(pub), ALG, false, []);
+  return crypto.subtle.deriveKey({ name: 'ECDH', public: q }, p, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function cifra(k, o) { const iv = crypto.getRandomValues(new Uint8Array(12)); return { v: b64(iv), c: b64grande(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, enc.encode(JSON.stringify(o)))) }; }
+async function decifra(k, m) { return JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: un64(m.v) }, k, un64(m.c)))); }
+function b64grande(buf) { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192)); return btoa(s); }
+async function topico(cod) { return CONFIG.prefixo + b64(await crypto.subtle.digest('SHA-256', enc.encode('sala:' + cod))).replace(/[^A-Za-z0-9]/g, '').slice(0, 22); }
+
+/* Liga em todos os servidores, publica em todos e descarta repetições */
 class Canal {
-  constructor(assina, rec, st) {
-    this.vistos = new Set(); this.fila = Promise.resolve();
-    this.cs = CONFIG.servidores.map(u => { const c = mqtt.connect(u, { clientId: 'cn_' + aleat(14), clean: true, keepalive: 25, reconnectPeriod: 2500, connectTimeout: 9000 });
-      c.on('connect', () => c.subscribe(assina, { qos: 0 }, () => { c.pronto = true; st && st(this.ligados().length); })); c.on('close', () => { c.pronto = false; st && st(this.ligados().length); }); c.on('error', () => { });
-      c.on('message', (t, raw) => { let m; try { m = JSON.parse(raw.toString()); } catch (e) { return; } if (!m || typeof m.m !== 'string' || this.vistos.has(m.m)) return; this.vistos.add(m.m); if (this.vistos.size > 1500) this.vistos.delete(this.vistos.values().next().value); this.fila = this.fila.then(() => rec(m)).catch(() => { }); }); return c; });
+  constructor(assina, aoReceber, aoStatus) {
+    this.vistos = new Set(); this.fila = Promise.resolve(); this.n = 0;
+    this.cs = CONFIG.servidores.map(u => {
+      const c = mqtt.connect(u, { clientId: 'cdb_' + aleat(14), clean: true, keepalive: 25, reconnectPeriod: 2500, connectTimeout: 9000 });
+      c.on('connect', () => c.subscribe(assina, { qos: 0 }, () => { c.pronto = true; aoStatus(this.ligados()); }));
+      c.on('close', () => { c.pronto = false; aoStatus(this.ligados()); });
+      c.on('error', () => { });
+      c.on('message', (t, raw) => {
+        let m; try { m = JSON.parse(raw.toString()); } catch (e) { return; }
+        if (!m || typeof m.m !== 'string' || this.vistos.has(m.m)) return;
+        this.vistos.add(m.m); if (this.vistos.size > 1500) this.vistos.delete(this.vistos.values().next().value);
+        this.fila = this.fila.then(() => aoReceber(m)).catch(() => { });
+      });
+      return c;
+    });
   }
-  ligados() { return this.cs.map((c, i) => c.pronto ? i : -1).filter(i => i >= 0); }
-  envia(t, o, so) { const s = JSON.stringify(Object.assign({ m: aleat(10) }, o)); this.cs.forEach((c, i) => { if (c.pronto && (so == null || so === i)) c.publish(t, s, { qos: 0 }); }); }
+  ligados() { return this.cs.filter(c => c.pronto).length; }
+  envia(t, o) { const s = JSON.stringify(Object.assign({ m: aleat(12) }, o)); this.cs.forEach(c => { if (c.pronto) c.publish(t, s, { qos: 0 }); }); }
   acorda() { this.cs.forEach(c => { if (!c.connected) try { c.reconnect(); } catch (e) { } }); }
   fecha() { this.cs.forEach(c => c.end(true)); }
 }
-const reune = pc => new Promise(r => { if (pc.iceGatheringState === 'complete') return r(); pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') r(); }); setTimeout(r, 2500); });
-/* relógio que não para quando a aba do anfitrião fica atrás de outra */
-function relogio(f, ms) { try { const w = new Worker(URL.createObjectURL(new Blob([`setInterval(()=>postMessage(0),${ms})`], { type: 'text/javascript' }))); w.onmessage = f; return () => w.terminate(); } catch (e) { const t = setInterval(f, ms); return () => clearInterval(t); } }
+const limpaNome = n => String(n || '').replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 14) || 'Jogador';
 
-/* ============ ANFITRIÃO ============ */
+/* ======================= RANK GERAL =======================
+   Guarda o resultado de cada sala: { sala: { t, j: { id: [nome, personagem, vitórias, partidas] } } }.
+   Cada aparelho tem o seu e, ao entrar em uma sala, todos juntam o que sabem. A mesma sala nunca conta duas vezes:
+   para cada pessoa vale o registro com mais partidas. Bots ficam de fora. */
+const Geral = {
+  le() { const g = guarda.get('cdb-geral'); return g && typeof g === 'object' && !Array.isArray(g) ? g : {}; },
+  junta(novo) {
+    if (!novo || typeof novo !== 'object') return false;
+    const g = this.le(); let mudou = false;
+    Object.keys(novo).slice(0, 400).forEach(c => {
+      const n = novo[c]; if (!/^[A-Z0-9]{4,8}$/.test(c) || !n || !n.j || typeof n.j !== 'object') return;
+      Object.keys(n.j).slice(0, 60).forEach(id => {
+        const x = n.j[id]; if (!/^[hj][A-Za-z0-9]{4,16}$/.test(id) || !Array.isArray(x)) return;
+        const v = x[2], p = x[3]; if (!Number.isInteger(v) || !Number.isInteger(p) || v < 0 || p < 1 || v > p || p > 9999) return;
+        const s = g[c], a = s && s.j[id]; if (a && a[3] >= p) return;
+        (g[c] = s || { t: 0, j: {} }).j[id] = [limpaNome(x[0]), String(x[1]).replace(/\W/g, '').slice(0, 20), v, p];
+        g[c].t = Math.max(g[c].t, Math.min(Date.now(), +n.t || 0)); mudou = true;
+      });
+    });
+    if (mudou) guarda.set('cdb-geral', g);
+    return mudou;
+  },
+  daSala(cod, rank) { const j = {}; Object.keys(rank || {}).forEach(id => { const r = rank[id]; if (id[0] !== 'b' && r.p) j[id] = [r.nome, r.av, r.v, r.p]; }); return Object.keys(j).length ? this.junta({ [cod]: { t: Date.now(), j } }) : false; },
+  /* o que vai pela rede: as salas mais recentes */
+  recentes() { const g = this.le(), r = {}; Object.keys(g).sort((a, b) => g[b].t - g[a].t).slice(0, 100).forEach(c => { r[c] = g[c]; }); return r; },
+  /* soma por nome, sem diferenciar maiúsculas nem acentos */
+  lista() {
+    const g = this.le(), m = {};
+    Object.keys(g).sort((a, b) => g[a].t - g[b].t).forEach(c => Object.values(g[c].j).forEach(x => {
+      const k = x[0].normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(), r = m[k] = m[k] || { v: 0, p: 0 };
+      r.nome = x[0]; r.av = x[1]; r.v += x[2]; r.p += x[3];
+    }));
+    return Object.values(m).sort((a, b) => b.v - a.v || a.p - b.p || a.nome.localeCompare(b.nome));
+  }
+};
+
+/* ======================= ANFITRIÃO ======================= */
 class Anfitriao {
-  static async cria(p) { const id = 'h' + aleat(8); return new Anfitriao({ cod: aleat(5), chave: await novaChave(), dono: id, jog: [{ id, nome: limpa(p.nome) || 'Capivara', vis: visOk(p.vis), time: 0, vit: 0 }], op: { mapa: 'lagoa', modo: 1, total: 20, nivel: 'medio', aberta: false }, chat: [], v: 1, n: 0 }); }
-  static salva() { const d = guarda.get('cn-sala'); return d && Date.now() - (d.em || 0) < 6 * 3600e3 ? d : null; }
-  constructor(d) { this.d = d; this.eu = d.dono; this.souDono = true; this.peers = {}; this.chaves = {}; this.ligados = 0; this.fase = 'sala'; this.P = null; this.res = null; }
-  async liga() {
-    this.base = await topico(this.d.cod); this.canal = new Canal(this.base + '/h', m => this.recebe(m), n => { this.ligados = n; this.avisa(); });
-    this.para = relogio(() => this.bate(), 16); this.tm = setInterval(() => this.lento(), 2000); this.ult = performance.now(); this.ac = 0; this.nt = 0; this.muda();
+  static salva() { return guarda.get('cdb-sala-v2'); }
+  static async cria(perfil, modo) {
+    const k = await novaChave(), id = 'h' + aleat(8);
+    return new Anfitriao({ cod: aleat(6), chave: k, dono: id, jog: [{ id, nome: limpaNome(perfil.nome), av: perfil.av }], op: { modo: modo === 'completo' ? 'completo' : 'basico', mascarado: modo === 'completo', reforma: true, tempo: 40, conversa: true }, s: null, partida: 0, rank: {}, chat: [], v: 1 });
   }
-  async chaveDe(p) { return this.chaves[p] || (this.chaves[p] = await deriva(this.d.chave.priv, p)); }
+  constructor(d) { this.d = d; if (!d.op.modo) d.op.modo = 'completo'; d.op.reforma = true; if (d.s && d.s.fase === 'fim') this.abreFila(d.fila && d.fila.r); d.jog.forEach(j => { j.cam = j.mic = false; }); this.eu = d.dono; this.souDono = true; this.vivos = {}; this.chaves = {}; this.feitos = new Set(); this.plano = {}; this.ouvintes = []; this.ia = guarda.get('cdb-ia') || null; this.iaErro = ''; this.ultFala = 0; this.ultTick = Date.now(); this.lidoHist = d.s ? d.s.hn : 0; this.ligados = 0; }
+  async liga() {
+    this.base = await topico(this.d.cod);
+    this.canal = new Canal(this.base + '/h', m => this.recebe(m), n => { this.ligados = n; this.avisa(); });
+    this.tm = setInterval(() => this.tick(), 400);
+    this.marca(); this.muda();
+  }
+  marca() { guarda.set('cdb-host-vivo', { cod: this.d.cod, t: Date.now() }); }
+  async chaveDe(pub) { return this.chaves[pub] || (this.chaves[pub] = await deriva(this.d.chave.priv, pub)); }
   async recebe(m) {
-    if (typeof m.i !== 'string' || typeof m.p !== 'string' || m.i.length > 20) return; const k = await this.chaveDe(m.p);
-    if (m.q) return this.poeMq(m.i, k, { t: 'oi' }); const j = this.d.jog.find(x => x.id === m.i); if (j && j.pub !== m.p) return; this.trata(m.i, await decifra(k, m), { k, pub: m.p });
-  }
-  async poeMq(id, k, o, so) { this.canal.envia(this.base + '/p/' + id, Object.assign({ p: this.d.chave.pub }, await cifra(k, o)), so); }
-  envia(id, o, rapido) { const p = this.peers[id]; if (!p) return; const c = rapido ? p.f : p.r; if (c && c.readyState === 'open') { if (rapido && c.bufferedAmount > 60000) return; try { c.send(JSON.stringify(o)); return; } catch (e) { } } if (rapido && this.nt % 3) return; this.poeMq(id, p.k, o, rapido ? p.br : undefined); }
-  on(id) { const p = this.peers[id]; return id === this.eu || !!(p && Date.now() - p.t < 9000); }
-  trata(id, o, orig) {
-    const d = this.d; let j = d.jog.find(x => x.id === id);
-    if (o.t === 'entrar' && orig) {
-      if (!j) { if (d.jog.length >= 12) return this.poeMq(id, orig.k, { t: 'nao', m: 'A sala já tem 12 jogadores.' }); j = { id, pub: orig.pub, nome: this.livre(o.nome), vis: visOk(o.vis), time: this.vago(), vit: 0 }; d.jog.push(j); this.diz(null, j.nome + ' entrou na sala.'); } else j.vis = visOk(o.vis);
-      this.peers[id] = Object.assign(this.peers[id] || {}, { k: orig.k, t: Date.now(), br: (o.br || []).find(i => this.canal.ligados().includes(i)) }); return this.muda();
+    if (typeof m.i !== 'string' || typeof m.p !== 'string' || m.i.length > 20) return;
+    const k = await this.chaveDe(m.p);
+    if (m.q) return this.responde(m.i, k, { t: 'oi' });
+    const j = this.d.jog.find(x => x.id === m.i);
+    if (j && (j.pub !== m.p)) return;
+    const o = await decifra(k, m);
+    if (o.t === 'entrar') {
+      const viv = this.vivos[m.i];
+      if (j) {
+        if (!o.f && viv && viv.s !== o.s && Date.now() - viv.t < 9000) return this.responde(m.i, k, { t: 'ocupado' });
+        j.nome = this.nomeLivre(o.nome, j.id); j.av = String(o.av).slice(0, 20);
+        if (j.saiu) { j.saiu = false; const g = this.noJogo(j.id); if (g) g.bot = false; }
+      } else {
+        this.dispensaVaga(1);
+        if (this.d.jog.length >= this.limite()) return this.responde(m.i, k, { t: 'cheia', n: this.limite() });
+        this.d.jog.push({ id: m.i, pub: m.p, nome: this.nomeLivre(o.nome), av: String(o.av).slice(0, 20) });
+        this.sistema(this.d.jog[this.d.jog.length - 1].nome + ' entrou na sala.');
+      }
+      this.vivos[m.i] = { t: Date.now(), s: o.s };
+      return this.muda();
     }
-    if (!j) { if (orig) this.poeMq(id, orig.k, { t: 'fora' }); return; } const p = this.peers[id]; if (p) p.t = Date.now();
-    switch (o.t) {
-      case 'c': if (this.P) this.P.comando(id, o); return;
-      case 'ping': if (!p) return this.trata(id, { t: 'entrar', vis: j.vis, nome: j.nome }, orig); if (o.v !== d.v) this.envia(id, this.estado(id)); else this.envia(id, { t: 'pong' }); return;
-      case 'rtc': return this.rtc(id, o.sdp);
-      case 'vis': j.vis = visOk(o.vis); if (o.nome) j.nome = this.livre(o.nome, id); return this.muda();
-      case 'time': if (this.fase === 'sala') { j.time = Math.max(0, Math.min(11, o.n | 0)); if (d.jog.filter(x => x !== j && x.time === j.time).length >= d.op.modo) j.time = this.vago(j); this.muda(); } return;
-      case 'chat': { const m = limpa(o.m, 90); if (m) this.diz(j, m); return this.muda(); }
-      case 'esp': { const q = this.P && this.P.j.find(x => x.id === id); if (q && !q.vivo) { const vs = this.P.j.filter(x => x.vivo && (x.time === q.time || !this.P.j.some(y => y.vivo && y.time === q.time))); if (vs.length) q.esp = vs[(vs.findIndex(x => x.k === q.esp) + 1) % vs.length].k; } return; }
-      case 'sair': return this.tira(id);
-    }
-    if (id !== this.eu) return;
-    switch (o.t) {
-      case 'op': if (this.fase !== 'sala') return; Object.assign(d.op, o.op); if (o.op.modo) { const c = {}; d.jog.forEach(x => { c[x.time] = (c[x.time] || 0) + 1; if (c[x.time] > d.op.modo) { x.time = this.vago(x); c[x.time] = (c[x.time] || 0) + 1; } }); } return this.muda();
-      case 'comecar': return this.comeca(); case 'lobby': this.fase = 'sala'; this.P = null; this.res = null; return this.muda(); case 'tirar': if (o.id !== this.eu) { const q = this.peers[o.id]; if (q) this.envia(o.id, { t: 'fora' }); setTimeout(() => this.tira(o.id), 200); } return;
-    }
+    if (!j || j.saiu) return this.responde(m.i, k, { t: 'fora' });
+    const antes = this.on(j.id); this.vivos[j.id] = { t: Date.now(), s: o.s };
+    if (o.t === 'ping') { if (!antes) this.muda(); else if (o.v !== this.d.v) this.mandaEstado(j); else this.responde(j.id, k, { t: 'pong' }); return; }
+    if (o.k) { this.responde(j.id, k, { t: 'ack', k: o.k }); if (this.feitos.has(o.k)) return; this.feitos.add(o.k); if (this.feitos.size > 800) this.feitos.delete(this.feitos.values().next().value); }
+    this.trata(j.id, o);
   }
-  livre(n, id) { n = limpa(n) || 'Capivara'; let r = n, i = 2; while (this.d.jog.some(j => j.id !== id && j.nome.toLowerCase() === r.toLowerCase())) r = n.slice(0, 10) + i++; return r; }
-  vago(j) { for (let t = 0; t < 12; t++) if (this.d.jog.filter(x => x !== j && x.time === t).length < this.d.op.modo) return t; return 0; }
-  diz(j, m) { this.d.chat.push({ i: this.d.chat.length ? this.d.chat[this.d.chat.length - 1].i + 1 : 1, n: j ? j.nome : '', m, time: j && this.fase === 'jogo' ? j.time : -1, j: j ? j.id : '' }); this.d.chat = this.d.chat.slice(-40); }
-  tira(id) { const i = this.d.jog.findIndex(j => j.id === id); if (i < 0 || id === this.eu) return; const p = this.peers[id]; if (p && p.pc) p.pc.close(); delete this.peers[id]; const q = this.P && this.P.j.find(x => x.id === id); if (q) q.fora = true; this.diz(null, this.d.jog[i].nome + ' saiu.'); this.d.jog.splice(i, 1); this.muda(); }
-  comeca() {
-    if (this.fase === 'jogo') return; const d = this.d, op = d.op, l = d.jog.map(j => ({ id: j.id, nome: j.nome, vis: j.vis, time: j.time })), ts = {}, nv = () => op.nivel === 'misto' ? ['facil', 'medio', 'dificil'][Math.random() * 3 | 0] : op.nivel;
-    const nomes = Jogo.NOMES_BOT.filter(n => !d.jog.some(j => j.nome === n)).sort(() => Math.random() - .5); let nb = 0;
-    const bot = t => l.push({ id: 'b' + nb, nome: nomes[nb++ % nomes.length], bot: true, nivel: nv(), time: t, vis: { pelo: Object.keys(PELO)[Math.random() * 5 | 0], ch: Object.keys(CHAPEU)[Math.random() * 8 | 0], b: Math.random() * 8 | 0 } });
-    l.forEach(x => { ts[x.time] = (ts[x.time] || 0) + 1; }); const total = Math.max(l.length, Math.min(20, op.total));
-    for (const t in ts) while (ts[t] < op.modo && l.length < total) { bot(+t); ts[t]++; } let t = 0; while (l.length < total) { while (ts[t] >= op.modo) t++; bot(t); ts[t] = (ts[t] || 0) + 1; }
-    if (new Set(l.map(x => x.time)).size < 2) return this.avisoLocal && this.avisoLocal('Precisa de pelo menos dois times. Aumente o número de capivaras para incluir bots.');
-    d.n++; this.P = new Jogo.Partida({ mapa: op.mapa === 'sorteio' ? Object.keys(Mapas.NOMES)[Math.random() * 3 | 0] : op.mapa, modo: op.modo, jogadores: l }); this.fase = 'jogo'; this.res = null; this.ac = -2.6; this.ult = performance.now(); this.nf = 0; d.chat = d.chat.filter(c => c.time < 0); this.muda();
-  }
-  bate() {
-    const a = performance.now(), dt = Math.min(.25, (a - this.ult) / 1000); this.ult = a; const P = this.P; if (!P || this.fase !== 'jogo') return; this.ac += dt; let n = 0; if (this.ac < 0) { if (a - (this.up || 0) > 120) { this.up = a; this.fotos(); } return; }
-    while (this.ac >= Jogo.DT && n < 8) { this.ac -= Jogo.DT; P.passo(); n++; this.loc && this.loc(P.visao(this.eu)); if (P.tick % 2 === 0) { this.nt++; this.fotos(1); } }
-    if (P.feed.length !== this.nf) { this.nf = P.feed.length; this.muda(); }
-    if (P.fim && !this.res) { this.res = { time: P.fim.time, l: P.j.map(p => ({ k: p.k, lugar: p.lugar || 1, banhos: p.banhos, molhou: Math.round(p.molhou) })).sort((x, y) => x.lugar - y.lugar || y.banhos - x.banhos) }; P.j.forEach(p => { if (p.time === P.fim.time) { const j = this.d.jog.find(x => x.id === p.id); if (j) j.vit++; } }); this.muda(); setTimeout(() => { if (this.P === P) { this.fase = 'fim'; this.muda(); } }, 2600); }
-  }
-  fotos(so) { const P = this.P; if (!so && this.loc) this.loc(P.visao(this.eu)); this.d.jog.forEach(j => { if (j.id === this.eu) return; const q = P.j.find(p => p.id === j.id); if (!q) return; q.fora = !this.on(j.id); if (!q.fora) this.envia(j.id, Object.assign({ t: 's' }, { s: P.visao(j.id) }), true); }); }
-  estado(id) {
-    const d = this.d, P = this.P, eu = P && P.j.find(p => p.id === id), t = eu ? eu.time : -2;
-    return { t: 'estado', v: d.v, cod: d.cod, dono: d.dono, op: d.op, fase: this.fase, n: d.n, eu: id, chat: d.chat.filter(c => c.time < 0 || c.time === t).slice(-22), jog: d.jog.map(j => ({ id: j.id, nome: j.nome, vis: j.vis, time: j.time, vit: j.vit, on: this.on(j.id) })),
-      jogo: P ? { mapa: P.mapa, modo: P.modo, k: eu ? eu.k : -1, el: P.j.map(p => ({ k: p.k, nome: p.nome, vis: p.vis, time: p.time, bot: p.bot })), feed: P.feed.slice(-5), nf: P.feed.length, res: this.res } : null };
-  }
-  muda() { this.d.v++; guarda.set('cn-sala', Object.assign({ em: Date.now() }, this.d)); this.d.jog.forEach(j => { if (j.id !== this.eu) this.envia(j.id, this.estado(j.id)); }); this.avisa(); }
-  avisa() { this.ouve && this.ouve(this.estado(this.eu), this.ligados ? 'ok' : 'sem'); }
-  lento() { const o = this.d.jog.map(j => this.on(j.id)).join(); if (o !== this.oo) { this.oo = o; this.muda(); } if (this.d.op.aberta && this.canal) { if (!this.pub) this.pub = new Canal(CONFIG.prefixo + 'nada', () => { }); this.pub.envia(CONFIG.prefixo + 'abertas', { cod: this.d.cod, nome: this.d.jog[0].nome, n: this.d.jog.length, mapa: this.d.op.mapa, modo: this.d.op.modo, fase: this.fase }); } }
-  async rtc(id, sdp) {
-    const p = this.peers[id]; if (!p || !window.RTCPeerConnection) return; if (p.pc) p.pc.close(); const pc = p.pc = new RTCPeerConnection({ iceServers: CONFIG.ice }); p.f = p.r = null;
-    pc.ondatachannel = ev => { const c = ev.channel; p[c.label] = c; c.onmessage = m => { let o; try { o = JSON.parse(m.data); } catch (e) { return; } p.t = Date.now(); if (o && o.t !== 'entrar') this.trata(id, o); }; if (c.label === 'r') c.onopen = () => this.envia(id, this.estado(id)); };
-    await pc.setRemoteDescription({ type: 'offer', sdp }); await pc.setLocalDescription(await pc.createAnswer()); await reune(pc); if (p.pc === pc) this.poeMq(id, p.k, { t: 'rtc', sdp: pc.localDescription.sdp });
-  }
-  enviar(o) { this.trata(this.eu, o); } cmd(c) { if (this.P) this.P.comando(this.eu, c); }
-  acorda() { this.canal && this.canal.acorda(); }
-  fecha() { this.d.jog.forEach(j => { if (j.id !== this.eu) this.envia(j.id, { t: 'nao', m: 'O anfitrião encerrou a sala.' }); }); this.para && this.para(); clearInterval(this.tm); guarda.del('cn-sala'); setTimeout(() => { this.canal.fecha(); this.pub && this.pub.fecha(); Object.values(this.peers).forEach(p => p.pc && p.pc.close()); }, 500); }
-}
+  nomeLivre(n, id) { n = limpaNome(n); let r = n, i = 2; while (this.d.jog.some(j => j.id !== id && j.nome.toLowerCase() === r.toLowerCase())) r = n.slice(0, 12) + ' ' + i++; return r; }
+  async responde(id, k, o) { this.canal.envia(this.base + '/p/' + id, Object.assign({ p: this.d.chave.pub }, await cifra(k, o))); }
+  on(id) { if (id === this.eu) return true; const j = this.d.jog.find(x => x.id === id); return !!(j && (j.bot || (this.vivos[id] && Date.now() - this.vivos[id].t < 15000))); }
+  noJogo(id) { return this.d.s && this.d.s.jog.find(j => j.id === id); }
+  enviar(o) { const r = this.trata(this.eu, o); if (r && r.erro) this.avisoLocal && this.avisoLocal(r.erro); }
 
-/* ============ CONVIDADO ============ */
-class Convidado {
-  constructor(cod, perfil) { this.cod = cod; this.perfil = perfil; this.v = 0; this.ligados = 0; this.t0 = Date.now(); this.uh = 0; }
-  async liga() {
-    const kk = 'cn-lugar-' + this.cod; let c = null; try { c = JSON.parse(sessionStorage.getItem(kk)); } catch (e) { } c = c || { id: 'j' + aleat(10), chave: await novaChave() }; try { sessionStorage.setItem(kk, JSON.stringify(c)); } catch (e) { }
-    this.c = c; this.eu = c.id; this.base = await topico(this.cod); this.canal = new Canal(this.base + '/p/' + c.id, m => this.recebe(m), n => { this.ligados = n; if (n && !this.k) this.ola(); this.avisa(); }); this.tm = setInterval(() => this.lento(), 1000);
-  }
-  ola() { this.canal.envia(this.base + '/h', { i: this.eu, p: this.c.chave.pub, q: 1 }); }
-  async poeMq(o, so) { if (this.k) this.canal.envia(this.base + '/h', Object.assign({ i: this.eu, p: this.c.chave.pub }, await cifra(this.k, o)), so); }
-  direto() { return !!(this.f && this.f.readyState === 'open' && this.r && this.r.readyState === 'open'); }
-  enviar(o) { if (this.direto()) try { this.r.send(JSON.stringify(o)); return; } catch (e) { } this.poeMq(o); }
-  cmd(c) { if (this.direto()) { try { this.f.send(JSON.stringify(c)); } catch (e) { } return; } const a = Date.now(); if (a - (this.uc || 0) > 110) { this.uc = a; this.poeMq(c, this.canal.ligados()[0]); } }
-  entra() { this.poeMq({ t: 'entrar', nome: this.perfil.nome, vis: this.perfil.vis, br: this.canal.ligados() }); }
-  async recebe(m) { if (typeof m.p !== 'string' || (this.hp && m.p !== this.hp)) return; const k = this.k || await deriva(this.c.chave.priv, m.p), o = await decifra(k, m); this.k = k; this.hp = m.p; this.trata(o); }
-  trata(o) {
-    this.uh = Date.now();
+  trata(id, o) {
+    const d = this.d, dono = id === this.eu;
     switch (o.t) {
-      case 'oi': if (!this.e) this.entra(); break; case 's': this.foto && this.foto(o.s); break;
-      case 'estado': if (o.v > this.v || !this.e) { this.v = o.v; const n = !this.e; this.e = o; if (n) this.rtc(); this.avisa(); } break;
-      case 'rtc': if (this.pc && this.pc.signalingState === 'have-local-offer') this.pc.setRemoteDescription({ type: 'answer', sdp: o.sdp }).catch(() => { }); break;
-      case 'nao': this.fim(o.m); break; case 'fora': if (this.e) this.fim('Você não está mais nesta sala.'); else this.entra(); break;
+      case 'jogada': {
+        if (!d.s || o.w !== d.s.janela || o.pt !== d.partida) return {};
+        const r = Motor.jogar(d.s, id, o.j || {});
+        if (r && r.erro) { if (!dono) { const j = d.jog.find(x => x.id === id); this.chaveDe(j.pub).then(k => this.responde(id, k, { t: 'aviso', m: r.erro })); } return r; }
+        this.aposJogo(); return {};
+      }
+      case 'chat': { const m = String(o.m || '').replace(/\s+/g, ' ').trim().slice(0, 160); if (m) { this.fala(id, m); this.botsOuvem(id, m); } return {}; }
+      case 'sair': this.tira(id, true); return {};
+      case 'geral': {   // junta o rank que a pessoa trouxe e devolve o de todos
+        const mudou = Geral.junta(o.g), g = Geral.recentes();
+        d.jog.forEach(j => { if (!j.bot && !j.saiu && j.id !== this.eu && (mudou ? this.vivos[j.id] : j.id === id)) this.chaveDe(j.pub).then(k => this.responde(j.id, k, { t: 'geral', g })); });
+        return {};
+      }
+      case 'denovo': if (d.fila && o.pt === d.partida && d.jog.some(j => j.id === id)) { d.fila.r[id] = !!o.v; this.muda(); } return {};
+      case 'midia': { const j = d.jog.find(x => x.id === id); if (j && !j.bot) { j.cam = !!o.cam; j.mic = !!o.mic; this.muda(); } return {}; }
+      case 'sinal': {
+        const j = d.jog.find(x => x.id === o.para); if (!j || j.bot || j.id === id || JSON.stringify(o.d || '').length > 30000) return {};
+        if (j.id === this.eu) this.aoSinal && this.aoSinal(id, o.d); else this.chaveDe(j.pub).then(k => this.responde(j.id, k, { t: 'sinal', de: id, d: o.d }));
+        return {};
+      }
+    }
+    if (!dono) return {};
+    switch (o.t) {
+      case 'op':
+        if (this.emJogo()) return erroJ();
+        if (o.op.modo) {
+          const c = o.op.modo === 'completo';
+          if (!c && d.jog.length > 6) return { erro: 'O Básico vai até 6 jogadores. Tire alguém da mesa antes de mudar.' };
+          Object.assign(d.op, { modo: c ? 'completo' : 'basico', mascarado: c });
+        } else Object.assign(d.op, o.op);
+        d.op.reforma = true;   // os lados valem nos dois modos
+        break;
+      case 'bot': {
+        if (this.emJogo()) return erroJ();
+        this.dispensaVaga(1);
+        if (d.jog.length >= this.limite()) return { erro: d.op.modo === 'basico' ? 'O Básico vai até 6 jogadores. Mude para o Completo para chamar mais gente.' : 'A mesa já tem 10 lugares ocupados.' };
+        this.poeBot(o.nivel); break;
+      }
+      case 'nivel': { const j = d.jog.find(x => x.id === o.id); if (j) { j.nivel = o.nivel; const g = this.noJogo(j.id); if (g) g.nivel = o.nivel; } break; }
+      case 'tirar': this.tira(o.id, false); return {};
+      case 'comecar': {
+        if (this.emJogo()) return erroJ();
+        const r = this.comeca(); if (r.erro) return r; break;
+      }
+      case 'sala': d.s = null; d.fila = null; this.plano = {}; break;
+      case 'ia': this.ia = o.ia; if (o.ia) guarda.set('cdb-ia', o.ia); else guarda.del('cdb-ia'); this.iaErro = ''; break;
+      case 'zerar': d.rank = {}; break;
+    }
+    this.muda(); return {};
+  }
+  poeBot(nivel, vaga) {
+    const d = this.d, livres = Bots.GENTE.filter(g => !d.jog.some(j => j.nome === g.nome));
+    const semAv = livres.filter(g => !d.jog.some(j => j.av === g.av)), g = Motor.embaralha((semAv.length ? semAv : livres).slice())[0];
+    const b = { id: 'b' + aleat(8), nome: g.nome, av: g.av, bot: true, nivel }; if (vaga) b.vaga = true;
+    d.jog.push(b); return b;
+  }
+  /* o bot que entrou só para completar 4 dá o lugar quando chega mais gente */
+  dispensaVaga(chegando) {
+    const d = this.d; if (this.emJogo() || !d.jog.some(j => j.vaga)) return;
+    if (d.jog.filter(j => !j.vaga).length + chegando >= 4) d.jog = d.jog.filter(j => !j.vaga);
+  }
+  /* começa com todos da sala ou só com quem aceitou na fila; os outros assistem */
+  comeca(ids) {
+    const d = this.d; d.jog = d.jog.filter(j => !j.saiu);
+    let q = d.jog.filter(j => !ids || ids.includes(j.id));
+    if (q.filter(j => !j.vaga).length >= 4) { d.jog = d.jog.filter(j => !j.vaga); q = q.filter(j => !j.vaga); }
+    if (q.length < 2) return { erro: 'Convide alguém ou inclua um bot para começar.' };
+    if (q.length === 3) {   // com 3, um bot completa a mesa e os lados ficam 2 contra 2
+      const nv = q.find(j => j.bot), b = this.poeBot(nv ? nv.nivel : 'medio', true); q.push(b);
+      this.sistema(b.nome + ' (bot) completou a mesa como 4º jogador.');
+    }
+    d.fila = null; d.partida++; d.s = Motor.nova(q, { mascarado: !!d.op.mascarado, reforma: !!d.op.reforma }, d.ultVenc);
+    this.lidoHist = 0; this.plano = {}; this.janela = null; return {};
+  }
+  /* ---- fila da nova partida: true joga, false não joga, sem resposta espera ---- */
+  abreFila(r) { this.d.fila = { r: r || {}, fim: Date.now() + FILA, ok: false }; }
+  resposta(j) { return j.bot ? true : this.d.fila.r[j.id]; }
+  cuidaFila(agora) {
+    const d = this.d, f = d.fila, todos = d.jog.every(j => this.resposta(j) !== undefined);
+    if (todos && !f.ok) { f.ok = true; f.antes = f.fim; f.fim = Math.min(f.fim, agora + 1800); return this.muda(); }
+    if (!todos && f.ok) { f.ok = false; f.fim = Math.max(f.antes, agora + 10000); return this.muda(); }
+    if (agora < f.fim) return;
+    const sim = d.jog.filter(j => this.resposta(j) === true), gente = sim.filter(j => !j.bot);
+    if (!gente.length || sim.length < 2) {
+      d.s = null; d.fila = null; this.plano = {};
+      this.sistema(gente.length ? 'Só ' + gente[0].nome + ' quis jogar de novo. A mesa voltou à sala.' : 'Ninguém quis jogar de novo. A mesa voltou à sala.');
+    } else this.comeca(sim.map(j => j.id));
+    this.muda();
+  }
+  limite() { return this.d.op.modo === 'basico' ? 6 : 10; }
+  emJogo() { return !!(this.d.s && this.d.s.fase !== 'fim'); }
+  tira(id, porVontade) {
+    const d = this.d, i = d.jog.findIndex(j => j.id === id); if (i < 0 || id === this.eu) return;
+    const j = d.jog[i], g = this.noJogo(id);
+    delete this.vivos[id];
+    if (this.emJogo() && g && Motor.vivo(g) && !j.bot) { g.bot = true; g.nivel = g.nivel || 'medio'; j.saiu = true; this.sistema(j.nome + (porVontade ? ' saiu' : ' foi retirado') + '. Um bot assumiu o lugar.'); }
+    else if (!(this.emJogo() && g && Motor.vivo(g))) { d.jog.splice(i, 1); if (!j.bot) this.sistema(j.nome + ' saiu da sala.'); }
+    this.muda();
+  }
+  aposJogo() {
+    const d = this.d, s = d.s;
+    if (s.fase === 'fim' && d.contada !== d.partida) {
+      d.contada = d.partida; d.ultVenc = s.vencedor;
+      s.jog.forEach(j => {
+        const r = d.rank[j.id] = d.rank[j.id] || { v: 0, seq: 0, max: 0, p: 0 };
+        r.nome = j.nome; r.av = j.av; r.p++;
+        if (j.id === s.vencedor) { r.v++; r.seq++; r.max = Math.max(r.max, r.seq); } else r.seq = 0;
+      });
+      d.jog = d.jog.filter(j => !j.saiu); this.abreFila();
+    }
+    this.muda(); this.botsComentam();
+  }
+  muda() {
+    const s = this.d.s, agora = Date.now();
+    this.d.v++;
+    if (s && this.janela !== s.janela) {
+      this.janela = s.janela; this.plano = {};
+      this.prazo = this.d.op.tempo && s.fase !== 'fim' ? agora + this.d.op.tempo * 1000 : 0;
+    }
+    if (s) Motor.esperando(s).forEach(id => {
+      const g = this.noJogo(id);
+      if (g.bot && !this.plano[id]) this.plano[id] = agora + ({ acao: 1900, perde: 1500, troca: 1900, espia: 1500, mostra: 1300 }[s.fase] || 1100) + Math.random() * 1500;
+    });
+    guarda.set('cdb-sala-v2', this.d); this.marca();
+    this.d.jog.forEach(j => { if (!j.bot && !j.saiu && j.id !== this.eu && this.vivos[j.id]) this.mandaEstado(j); });
+    this.avisa();
+  }
+  estado(id) {
+    const d = this.d;
+    return { t: 'estado', v: d.v, cod: d.cod, dono: d.dono, op: d.op, partida: d.partida, rank: d.rank, prox: d.jog.some(j => j.id === d.ultVenc && !j.saiu) ? d.ultVenc : null, chat: d.chat.slice(-30), eu: id,
+      jog: d.jog.map(j => ({ id: j.id, nome: j.nome, av: j.av, bot: !!j.bot, nivel: j.nivel, on: this.on(j.id), saiu: !!j.saiu, cam: !!j.cam && this.on(j.id), mic: !!j.mic && this.on(j.id) })),
+      jogo: d.s ? Motor.visao(d.s, id) : null, resta: this.prazo && this.emJogo() ? Math.max(0, this.prazo - Date.now()) : 0,
+      fila: d.s && d.s.fase === 'fim' && d.fila ? { r: Object.fromEntries(d.jog.map(j => [j.id, this.resposta(j)])), ok: d.fila.ok, resta: Math.max(0, d.fila.fim - Date.now()), total: FILA } : null };
+  }
+  async mandaEstado(j) { const v = this.estado(j.id); this.responde(j.id, await this.chaveDe(j.pub), v); }
+  avisa() { const e = this.estado(this.eu); this.ouvintes.forEach(f => f(e, this.ligados > 0 ? 'ok' : 'sem')); }
+  tick() {
+    const agora = Date.now(), lac = agora - this.ultTick; this.ultTick = agora;
+    if (lac > 4000 && this.prazo) this.prazo += lac;     // o aparelho dormiu: ninguém perde tempo por isso
+    if (agora - (this.ultMarca || 0) > 2000) { this.ultMarca = agora; this.marca(); }
+    const on = this.d.jog.map(j => this.on(j.id)).join(); if (on !== this.ultOn) { this.ultOn = on; return this.muda(); }
+    const s = this.d.s; if (!s) return;
+    if (s.fase === 'fim') { if (this.d.fila) { if (lac > 4000) this.d.fila.fim += lac; this.cuidaFila(agora); } return; }
+    const esp = Motor.esperando(s);
+    for (const id of esp) {
+      if (this.plano[id] && agora >= this.plano[id]) {
+        delete this.plano[id];
+        const g = this.noJogo(id); if (!g.bot) continue;
+        const v = Motor.visao(s, id); let r;
+        try { r = Motor.jogar(s, id, Bots.decidir(v, g.nivel)); } catch (e) { r = { erro: 1 }; }
+        if (r.erro) Motor.jogar(s, id, Motor.automatico(s, id));
+        return this.aposJogo();
+      }
+    }
+    if (this.prazo && agora >= this.prazo) {
+      const w = s.janela;
+      for (const id of esp) { if (s.janela !== w) break; Motor.jogar(s, id, Motor.automatico(s, id)); }
+      this.aposJogo();
     }
   }
-  async rtc() {
-    if (!window.RTCPeerConnection) return; this.urt = Date.now(); if (this.pc) this.pc.close(); const pc = this.pc = new RTCPeerConnection({ iceServers: CONFIG.ice }), lig = c => { c.onmessage = m => { try { this.trata(JSON.parse(m.data)); } catch (e) { } }; return c; };
-    this.f = lig(pc.createDataChannel('f', { ordered: false, maxRetransmits: 0 })); this.r = lig(pc.createDataChannel('r')); await pc.setLocalDescription(await pc.createOffer()); await reune(pc); if (this.pc === pc) this.poeMq({ t: 'rtc', sdp: pc.localDescription.sdp });
+  /* ---- conversa ---- */
+  sistema(m) { this.d.chat.push({ k: aleat(6), s: 1, m, t: Date.now() }); this.d.chat = this.d.chat.slice(-60); }
+  fala(id, m) { const j = this.d.jog.find(x => x.id === id) || this.noJogo(id); if (!j) return; this.d.chat.push({ k: aleat(6), j: id, n: j.nome, m, t: Date.now() }); this.d.chat = this.d.chat.slice(-60); this.muda(); }
+  botsOuvem(id, m) {
+    if (!this.d.op.conversa) return;
+    const bs = this.d.jog.filter(j => j.bot); if (!bs.length) return;
+    const t = m.toLowerCase(), citado = bs.find(b => t.includes(b.nome.toLowerCase()) || b.nome.toLowerCase().split(' ').some(p => p.length > 3 && !/^(dona|mestre|doutora)$/.test(p) && t.includes(p)));
+    if (!citado && Date.now() - this.ultFala < 2500) return;
+    const b = citado || bs[Motor.sorteio(bs.length)], quem = this.d.jog.find(j => j.id === id);
+    this.botFala(b, 'chat', `${quem ? quem.nome : 'Alguém'} disse no chat: "${m}". Responda.`, m);
   }
-  lento() { const a = Date.now(); if (!this.k) { if (a - (this.uo || 0) > 2300) { this.uo = a; this.ola(); } } else if (!this.e) this.entra(); else { if (a - (this.up || 0) > 1900) { this.up = a; this.enviar({ t: 'ping', v: this.v }); } if (!this.direto() && a - (this.urt || 0) > 14000) this.rtc(); } const s = this.st(); if (s !== this.us) { this.us = s; this.avisa(); } }
-  st() { return !this.ligados && !this.direto() ? 'sem' : !this.uh ? (Date.now() - this.t0 > 12000 ? 'nada' : 'procura') : Date.now() - this.uh > 8000 ? 'host' : 'ok'; }
-  avisa() { this.ouve && this.ouve(this.e || null, this.st()); }
-  acorda() { this.canal && this.canal.acorda(); }
-  fim(m) { this.fecha(1); this.aoFim && this.aoFim(m); }
-  fecha(ja) { if (!ja) this.enviar({ t: 'sair' }); clearInterval(this.tm); try { sessionStorage.removeItem('cn-lugar-' + this.cod); } catch (e) { } setTimeout(() => { this.canal.fecha(); this.pc && this.pc.close(); }, 400); }
+  botsComentam() {
+    const s = this.d.s; if (!s) return;
+    const novos = s.hist.filter(h => h.n > this.lidoHist); this.lidoHist = s.hn;
+    if (!this.d.op.conversa || Date.now() - this.ultFala < 7000) return;
+    const T = { acao: 'blefar', bloqueio: 'bloquear', duvida: 'duvidar', provou: 'provei', blefe: 'pego', perdeu: 'perder', eliminado: 'sair', venceu: 'vencer' };
+    for (const h of novos.reverse()) {
+      const g = T[h.t] && this.noJogo(h.j), b = g && this.d.jog.find(j => j.id === h.j && j.bot);
+      if (!b || (h.t === 'acao' && !h.p)) continue;
+      if (Math.random() > ({ acao: .22, venceu: 1, eliminado: .8, blefe: .7, provou: .6 }[h.t] || .4)) continue;
+      return this.botFala(b, T[h.t], 'Acabou de acontecer: ' + Textos.hist(h, s.jog, true) + ' Comente como ' + b.nome + '.');
+    }
+  }
+  async botFala(b, tipo, momento, texto) {
+    this.ultFala = Date.now();
+    let m = null; const t0 = Date.now();
+    if (this.ia && this.ia.chave) {
+      const s = this.d.s, mesa = s ? s.jog.map(j => `${j.nome}: ${j.moedas} moedas, ${j.cartas.filter(c => !c.fora).length} aliados ocultos` + (j.cartas.some(c => c.fora) ? ', revelou ' + j.cartas.filter(c => c.fora).map(c => Motor.PAPEIS[c.p].nome).join(' e ') : '')).join('; ') : 'na sala, antes de começar';
+      try {
+        m = await Bots.falaIA(this.ia, b, { mesa, momento, hist: s ? s.hist.slice(-8).map(h => Textos.hist(h, s.jog, true)).join('\n') : '', chat: this.d.chat.filter(c => !c.s).slice(-8).map(c => c.n + ': ' + c.m).join('\n') });
+        this.iaErro = 'ok';
+      } catch (e) { this.iaErro = 'A IA não respondeu (' + (e.name === 'AbortError' ? 'demorou demais' : e.message) + '). Os bots estão usando as falas prontas.'; }
+    }
+    m = m || Bots.falaPronta(tipo, texto);
+    setTimeout(() => { if (this.d.jog.some(j => j.id === b.id)) this.fala(b.id, m); }, Math.max(0, 900 + Math.random() * 1200 - (Date.now() - t0)));
+  }
+  acorda() { this.canal.acorda(); this.muda(); }
+  encerra() { clearInterval(this.tm); this.d.jog.forEach(j => { if (j.pub) this.chaveDe(j.pub).then(k => this.responde(j.id, k, { t: 'fim' })); }); guarda.del('cdb-sala-v2'); guarda.del('cdb-host-vivo'); setTimeout(() => this.canal.fecha(), 600); }
 }
-/* salas marcadas como abertas pelos anfitriões */
-class Abertas { constructor(f) { this.l = {}; this.f = f; this.canal = new Canal(CONFIG.prefixo + 'abertas', m => { if (!/^[A-Z0-9]{4,8}$/.test(m.cod || '')) return; this.l[m.cod] = { cod: m.cod, nome: limpa(m.nome), n: Math.min(12, m.n | 0), mapa: limpa(m.mapa, 8), modo: Math.min(3, Math.max(1, m.modo | 0)), fase: m.fase === 'sala' ? 'sala' : 'jogo', t: Date.now() }; this.da(); }); this.tm = setInterval(() => this.da(), 2500); } da() { for (const k in this.l) if (Date.now() - this.l[k].t > 8000) delete this.l[k]; this.f(Object.values(this.l)); } fecha() { clearInterval(this.tm); this.canal.fecha(); } }
-window.Rede = { Anfitriao, Convidado, Abertas, guarda };
+const FILA = 30000;   // tempo para responder se joga de novo
+const erroJ = () => ({ erro: 'Isso só pode ser mudado entre as partidas.' });
+
+/* ======================= CONVIDADO ======================= */
+class Convidado {
+  constructor(cod, perfil) { this.cod = cod; this.perfil = perfil; this.sess = aleat(6); this.fila = []; this.v = 0; this.ouvintes = []; this.ultHost = 0; this.ligados = 0; this.t0 = Date.now(); }
+  async liga() {
+    const kk = 'cdb-lugar-' + this.cod; let c = null;
+    try { c = JSON.parse(sessionStorage.getItem(kk)); } catch (e) { }
+    this.forca = !!c; c = c || guarda.get(kk) || await this.credencial();
+    this.usa(c);
+    this.base = await topico(this.cod); this.abre();
+    this.tm = setInterval(() => this.tick(), 1000);
+  }
+  async credencial() { const k = await novaChave(); return { id: 'j' + aleat(10), chave: k }; }
+  usa(c) { this.c = c; this.eu = c.id; const kk = 'cdb-lugar-' + this.cod; try { sessionStorage.setItem(kk, JSON.stringify(c)); } catch (e) { } guarda.set(kk, c); }
+  abre() { if (this.canal) this.canal.fecha(); this.k = null; this.canal = new Canal(this.base + '/p/' + this.eu, m => this.recebe(m), n => { this.ligados = n; if (n && !this.k) this.ola(); this.avisa(); }); }
+  ola() { this.canal.envia(this.base + '/h', { i: this.eu, p: this.c.chave.pub, q: 1 }); }
+  async manda(o) { if (!this.k) return; o.s = this.sess; this.canal.envia(this.base + '/h', Object.assign({ i: this.eu, p: this.c.chave.pub }, await cifra(this.k, o))); }
+  entra() { this.manda({ t: 'entrar', nome: this.perfil.nome, av: this.perfil.av, f: this.forca }); }
+  async recebe(m) {
+    if (typeof m.p !== 'string') return;
+    if (this.hpub && m.p !== this.hpub) return;
+    const k = this.k || await deriva(this.c.chave.priv, m.p), o = await decifra(k, m);
+    this.hpub = m.p; this.k = k; this.ultHost = Date.now();
+    switch (o.t) {
+      case 'oi': if (!this.e) this.entra(); break;
+      case 'estado': if (o.v >= this.v || o.partida !== (this.e && this.e.partida)) { this.v = o.v; this.e = o; this.forca = true; this.avisa(); if (!this.trouxe) { this.trouxe = true; this.enviar({ t: 'geral', g: Geral.recentes() }); } } break;
+      case 'geral': Geral.junta(o.g); break;
+      case 'ack': this.fila = this.fila.filter(x => x.k !== o.k); break;
+      case 'sinal': this.aoSinal && this.aoSinal(o.de, o.d); break;
+      case 'aviso': this.avisoLocal && this.avisoLocal(o.m); break;
+      case 'ocupado': this.usa(await this.credencial()); this.hpub = null; this.forca = false; this.abre(); break;
+      case 'cheia': this.fim('A mesa já está cheia, com ' + (o.n || 10) + ' jogadores.'); break;
+      case 'fora': if (this.e) this.fim('Você não está mais nesta sala.'); else this.entra(); break;
+      case 'fim': this.fim('O anfitrião encerrou a sala.'); break;
+    }
+  }
+  enviar(o) { o = Object.assign({ k: aleat(8) }, o); this.fila.push(Object.assign({ te: Date.now() }, o)); this.manda(o); }
+  tick() {
+    const a = Date.now();
+    if (!this.k) { if (a - (this.uo || 0) > 2500) { this.uo = a; this.ola(); } }
+    else if (!this.e) { if (a - (this.ue || 0) > 2500) { this.ue = a; this.entra(); } }
+    else {
+      if (a - (this.up || 0) > 4000) { this.up = a; this.manda({ t: 'ping', v: this.v }); }
+      this.fila = this.fila.filter(x => a - x.te < 20000);
+      this.fila.forEach(x => { if (a - (x.ur || x.te) > 2200) { x.ur = a; const o = Object.assign({}, x); delete o.te; delete o.ur; this.manda(o); } });
+    }
+    this.avisaStatus();
+  }
+  status() { if (!this.ligados) return 'sem'; if (!this.ultHost) return Date.now() - this.t0 > 12000 ? 'nada' : 'procura'; return Date.now() - this.ultHost > 13000 ? 'host' : 'ok'; }
+  avisa() { this.us = this.status(); this.ouvintes.forEach(f => f(this.e || null, this.us)); }
+  avisaStatus() { if (this.us !== this.status()) this.avisa(); }
+  acorda() { this.canal.acorda(); this.up = 0; }
+  fim(m) { this.fecha(); this.aoFim && this.aoFim(m); }
+  fecha() { clearInterval(this.tm); this.canal.fecha(); }
+  async sair() { await this.manda({ t: 'sair' }); try { sessionStorage.removeItem('cdb-lugar-' + this.cod); } catch (e) { } guarda.del('cdb-lugar-' + this.cod); setTimeout(() => this.fecha(), 500); }
+}
+window.Rede = { Anfitriao, Convidado, Geral, guarda };
 })();
